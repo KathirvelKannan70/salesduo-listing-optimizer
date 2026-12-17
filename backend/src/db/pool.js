@@ -11,6 +11,8 @@ const pool = mysql.createPool({
   connectionLimit: 10,
   queueLimit: 0,
   charset: 'utf8mb4',
+  // Treat DATETIME values consistently as UTC so timestamps never drift across servers
+  timezone: 'Z',
   // Enable SSL when connecting to managed cloud MySQL providers (e.g. Aiven, TiDB, Railway)
   ...(process.env.DB_SSL === 'true' ? { ssl: { rejectUnauthorized: false } } : {}),
 });

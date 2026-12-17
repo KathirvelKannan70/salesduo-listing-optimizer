@@ -1,9 +1,18 @@
 const axios = require('axios');
 const cheerio = require('cheerio');
 
-// Amazon ASINs are always 10 uppercase alphanumeric characters
+// Amazon ASINs (and ISBN-10 book ASINs) are 10 uppercase alphanumeric characters
 const ASIN_REGEX = /^[A-Z0-9]{10}$/;
 const REQUEST_TIMEOUT_MS = 12000;
+
+// Allowlist prevents arbitrary host SSRF if marketplace is passed via config or request
+const ALLOWED_DOMAINS = new Set([
+  'www.amazon.com',
+  'www.amazon.in',
+  'www.amazon.co.uk',
+  'www.amazon.de',
+  'www.amazon.ca',
+]);
 
 // Helper to create an Error with an attached HTTP status code for the Express error handler
 function createHttpError(status, message) {
@@ -29,12 +38,28 @@ function normalizeAndValidateAsin(rawAsin) {
   return asin;
 }
 
+// Resolves and validates the Amazon storefront domain against the allowlist
+function resolveAmazonDomain(requestedDomain) {
+  const raw = requestedDomain || process.env.AMAZON_DOMAIN || 'www.amazon.com';
+  const cleaned = raw.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const normalized = cleaned.startsWith('www.') ? cleaned : `www.${cleaned}`;
+
+  if (!ALLOWED_DOMAINS.has(normalized)) {
+    throw createHttpError(
+      400,
+      `Unsupported Amazon marketplace "${raw}". Supported domains: ${Array.from(ALLOWED_DOMAINS).join(', ')}.`
+    );
+  }
+
+  return normalized;
+}
+
 // Cleans extra whitespace and line breaks left behind by Amazon's HTML templates
 function cleanText(text) {
   return (text || '').replace(/\s+/g, ' ').trim();
 }
 
-// Detects common Amazon bot-check or CAPTCHA challenge pages
+// Detects common Amazon bot-check, CAPTCHA, or soft-block interstitial pages
 function isBlockedOrCaptchaPage(html, $) {
   const pageTitle = cleanText($('title').text()).toLowerCase();
   const bodySnippet = html.slice(0, 15000).toLowerCase();
@@ -50,30 +75,82 @@ function isBlockedOrCaptchaPage(html, $) {
   );
 }
 
-// Extracts title, bullet points, and description with fallback selectors for layout variations
+// Extracts canonical ASIN from Amazon's canonical link tag when a variation redirects
+function extractCanonicalAsin($) {
+  const canonicalHref = $('link[rel="canonical"]').attr('href') || '';
+  const match = canonicalHref.match(/\/dp\/([A-Z0-9]{10})(?:[/?#]|$)/i);
+  return match ? match[1].toUpperCase() : null;
+}
+
+// Extracts the primary Amazon product image URL with fallbacks for standard and book pages
+function extractProductImageUrl($) {
+  const candidates = [];
+
+  const landingImg = $('#landingImage');
+  if (landingImg.length) {
+    candidates.push(landingImg.attr('data-old-hires'));
+    const dynamicAttr = landingImg.attr('data-a-dynamic-image');
+    if (dynamicAttr) {
+      try {
+        const urls = Object.keys(JSON.parse(dynamicAttr));
+        if (urls.length > 0) candidates.push(urls[0]);
+      } catch {
+        // Ignore malformed dynamic-image JSON
+      }
+    }
+    candidates.push(landingImg.attr('src'));
+  }
+
+  // Book and alternate layout fallbacks
+  candidates.push(
+    $('#imgBlkFront').attr('src'),
+    $('#ebooksImgBlkFront').attr('src'),
+    $('#main-image-container img').first().attr('src'),
+    $('meta[property="og:image"]').attr('content')
+  );
+
+  for (const rawUrl of candidates) {
+    if (typeof rawUrl !== 'string') continue;
+    const trimmed = rawUrl.trim();
+    if (/^https?:\/\//i.test(trimmed) && trimmed.length <= 1000) {
+      return trimmed;
+    }
+  }
+
+  return null;
+}
+
+// Extracts title, bullet points, description, image, and field-source metadata with fallback selectors
 function parseListingHtml(html) {
   const $ = cheerio.load(html);
 
-  const title = cleanText(
-    $('#productTitle').text() ||
-      $('h1#title').text() ||
-      $('#ebooksProductTitle').text()
-  );
+  let title = cleanText($('#productTitle').text());
+  let titleSource = title ? '#productTitle' : null;
+
+  if (!title) {
+    title = cleanText($('h1#title').text());
+    if (title) titleSource = 'h1#title';
+  }
+  if (!title) {
+    title = cleanText($('#ebooksProductTitle').text());
+    if (title) titleSource = '#ebooksProductTitle';
+  }
 
   // Pull bullet points from the main feature-bullets block and filter out fit-checker boilerplate
-  const rawBullets = $('#feature-bullets ul li span.a-list-item')
+  let bulletsSource = '#feature-bullets';
+  let rawBullets = $('#feature-bullets ul li span.a-list-item')
     .map((_, el) => cleanText($(el).text()))
     .get();
 
-  const fallbackBullets =
-    rawBullets.length > 0
-      ? rawBullets
-      : $('#featurebullets_feature_div li span.a-list-item')
-          .map((_, el) => cleanText($(el).text()))
-          .get();
+  if (rawBullets.length === 0) {
+    rawBullets = $('#featurebullets_feature_div li span.a-list-item')
+      .map((_, el) => cleanText($(el).text()))
+      .get();
+    bulletsSource = rawBullets.length > 0 ? '#featurebullets_feature_div' : null;
+  }
 
   const seenBullets = new Set();
-  const bullets = fallbackBullets.filter((text) => {
+  const bullets = rawBullets.filter((text) => {
     const lower = text.toLowerCase();
     if (!text) return false;
     if (lower.includes('make sure this fits')) return false;
@@ -83,16 +160,27 @@ function parseListingHtml(html) {
     return true;
   });
 
-  // Try standard productDescription first, then fall back to book description or A+ content paragraphs
+  if (bullets.length === 0) {
+    bulletsSource = null;
+  }
+
+  // Try standard productDescription first, then book description (ISBN-10), then A+ paragraphs
   let description = cleanText(
     $('#productDescription p')
       .map((_, el) => $(el).text())
       .get()
       .join(' ') || $('#productDescription').text()
   );
+  let descriptionSource = description ? '#productDescription' : null;
 
   if (!description) {
-    description = cleanText($('#bookDescription_feature_div').text());
+    // Books often store the full synopsis inside #bookDescription_feature_div (or a noscript block)
+    description = cleanText(
+      $('#bookDescription_feature_div noscript').text() ||
+        $('#bookDescription_feature_div span').text() ||
+        $('#bookDescription_feature_div').text()
+    );
+    if (description) descriptionSource = '#bookDescription_feature_div';
   }
 
   if (!description) {
@@ -100,18 +188,36 @@ function parseListingHtml(html) {
       $('#aplus p')
         .map((_, el) => $(el).text())
         .get()
-        .slice(0, 4)
+        .slice(0, 5)
         .join(' ')
     );
+    if (description) descriptionSource = '#aplus';
   }
 
-  return { title, bullets, description };
+  const availabilityText = cleanText($('#availability').text()).toLowerCase();
+  const isUnavailable =
+    availabilityText.includes('currently unavailable') ||
+    availabilityText.includes('we don\'t know when or if this item will be back in stock');
+
+  return {
+    title,
+    bullets,
+    description,
+    imageUrl: extractProductImageUrl($),
+    canonicalAsin: extractCanonicalAsin($),
+    isUnavailable,
+    fieldSources: {
+      title: titleSource,
+      bullets: bulletsSource,
+      description: descriptionSource,
+    },
+  };
 }
 
 // Fetches the live Amazon product page for an ASIN and returns parsed listing attributes
-async function fetchAmazonListing(rawAsin) {
+async function fetchAmazonListing(rawAsin, options = {}) {
   const asin = normalizeAndValidateAsin(rawAsin);
-  const domain = (process.env.AMAZON_DOMAIN || 'www.amazon.com').replace(/^https?:\/\//, '').replace(/\/$/, '');
+  const domain = resolveAmazonDomain(options.domain);
   const url = `https://${domain}/dp/${asin}`;
 
   let response;
@@ -141,7 +247,7 @@ async function fetchAmazonListing(rawAsin) {
   }
 
   if (response.status === 404) {
-    throw createHttpError(404, `No Amazon product page found for ASIN ${asin}.`);
+    throw createHttpError(404, `No Amazon product page found for ASIN ${asin} on ${domain}.`);
   }
 
   if (response.status === 429 || response.status === 503) {
@@ -177,21 +283,36 @@ async function fetchAmazonListing(rawAsin) {
   if (!parsed.title) {
     throw createHttpError(
       422,
-      `Unable to extract product title for ASIN ${asin}. The page layout may have changed or the ASIN may be unavailable.`
+      `Unable to extract product title for ASIN ${asin}. The page may be discontinued, soft-blocked, or use an unsupported layout.`
+    );
+  }
+
+  // Guard against unavailable placeholder pages that have a title shell but zero usable detail
+  if (parsed.isUnavailable && parsed.bullets.length === 0 && !parsed.description) {
+    throw createHttpError(
+      422,
+      `ASIN ${asin} appears discontinued or unavailable with no product bullets or description to optimize.`
     );
   }
 
   return {
     asin,
+    canonicalAsin: parsed.canonicalAsin && parsed.canonicalAsin !== asin ? parsed.canonicalAsin : null,
+    imageUrl: parsed.imageUrl,
     title: parsed.title,
     bullets: parsed.bullets,
     description: parsed.description,
+    isUnavailable: parsed.isUnavailable,
+    fieldSources: parsed.fieldSources,
   };
 }
 
 module.exports = {
   ASIN_REGEX,
+  ALLOWED_DOMAINS,
   normalizeAndValidateAsin,
+  resolveAmazonDomain,
+  isBlockedOrCaptchaPage,
   parseListingHtml,
   fetchAmazonListing,
 };
