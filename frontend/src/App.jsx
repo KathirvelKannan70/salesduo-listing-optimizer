@@ -150,7 +150,7 @@ function App() {
           {serverOnline !== null && (
             <div className={`status-pill ${serverOnline ? 'status-online' : 'status-offline'}`}>
               <span className="status-dot" aria-hidden="true" />
-              <span>{serverOnline ? 'API & MySQL Ready' : 'Backend Offline'}</span>
+              <span>{serverOnline ? 'Service online' : 'Service offline'}</span>
             </div>
           )}
         </div>
@@ -170,8 +170,8 @@ function App() {
                 </span>
               </h1>
               <p className="hero-subtitle">
-                Enter an ASIN to extract the live Amazon listing, generate policy-compliant titles,
-                bullets, descriptions, and keywords with Gemini AI, and track every run in MySQL.
+                Enter any Amazon ASIN to pull the live listing, craft policy-compliant titles,
+                bullets, and high-intent keywords, and compare every optimization side by side.
               </p>
             </>
           )}

@@ -4,6 +4,8 @@ const cheerio = require('cheerio');
 // Amazon ASINs (and ISBN-10 book ASINs) are 10 uppercase alphanumeric characters
 const ASIN_REGEX = /^[A-Z0-9]{10}$/;
 const REQUEST_TIMEOUT_MS = 12000;
+const SCRAPER_API_TIMEOUT_MS = 25000;
+const MAX_DIRECT_RETRIES = 1;
 
 // Allowlist prevents arbitrary host SSRF if marketplace is passed via config or request
 const ALLOWED_DOMAINS = new Set([
@@ -218,24 +220,56 @@ function parseListingHtml(html) {
 async function fetchAmazonListing(rawAsin, options = {}) {
   const asin = normalizeAndValidateAsin(rawAsin);
   const domain = resolveAmazonDomain(options.domain);
-  const url = `https://${domain}/dp/${asin}`;
+  const targetUrl = `https://${domain}/dp/${asin}`;
+  const scraperApiKey = (process.env.SCRAPER_API_KEY || '').trim();
 
   let response;
   try {
-    response = await axios.get(url, {
-      timeout: REQUEST_TIMEOUT_MS,
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
-        'Accept-Encoding': 'gzip, deflate, br',
-        'Upgrade-Insecure-Requests': '1',
-        'Cache-Control': 'no-cache',
-      },
-      // Handle non-2xx statuses explicitly below instead of letting Axios throw generic errors
-      validateStatus: () => true,
-    });
+    if (scraperApiKey) {
+      // Optional Scraping API gateway for cloud deployments where datacenter IPs get HTTP 503-throttled
+      response = await axios.get('https://api.scraperapi.com/', {
+        params: {
+          api_key: scraperApiKey,
+          url: targetUrl,
+          country_code: domain.endsWith('.in') ? 'in' : 'us',
+        },
+        timeout: SCRAPER_API_TIMEOUT_MS,
+        validateStatus: () => true,
+      });
+    } else {
+      const acceptLanguage = domain.endsWith('.in')
+        ? 'en-IN,en-US;q=0.9,en;q=0.8'
+        : 'en-US,en;q=0.9';
+
+      for (let attempt = 0; attempt <= MAX_DIRECT_RETRIES; attempt += 1) {
+        response = await axios.get(targetUrl, {
+          timeout: REQUEST_TIMEOUT_MS,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            Accept:
+              'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+            'Accept-Language': acceptLanguage,
+            'Accept-Encoding': 'gzip, deflate, br',
+            'Upgrade-Insecure-Requests': '1',
+            'Sec-Fetch-Dest': 'document',
+            'Sec-Fetch-Mode': 'navigate',
+            'Sec-Fetch-Site': 'none',
+            'Sec-Fetch-User': '?1',
+            'Cache-Control': 'no-cache',
+          },
+          // Handle non-2xx statuses explicitly below instead of letting Axios throw generic errors
+          validateStatus: () => true,
+        });
+
+        // One polite retry if Amazon returns a transient 503 on the first request
+        if (response.status === 503 && attempt < MAX_DIRECT_RETRIES) {
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          continue;
+        }
+        break;
+      }
+    }
   } catch (err) {
     if (err.code === 'ECONNABORTED') {
       throw createHttpError(504, `Timed out while fetching ASIN ${asin} from Amazon.`);
