@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Environment variables (never commit real API keys or DB passwords)
+.env
+backend/.env
+frontend/.env
+frontend/.env.local
+
+# Build outputs
+frontend/dist/
+
+# Logs and OS files
+*.log
+.DS_Store
+Thumbs.db
