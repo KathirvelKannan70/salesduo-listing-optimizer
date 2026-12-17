@@ -41,12 +41,13 @@ function App() {
     setFormResetKey((prev) => prev + 1);
   }
 
-  // Reset stale comparison/history state when switching to a different ASIN
+  // Reset stale comparison/history state whenever switching ASINs (including from "All History")
   function resetIfSwitchingAsin(nextAsin) {
-    if (activeAsin && activeAsin !== nextAsin) {
+    if (activeAsin !== nextAsin) {
       setSelectedRun(null);
       setCompareRun(null);
       setHistoryRuns([]);
+      setHasLoadedHistory(false);
     }
   }
 
