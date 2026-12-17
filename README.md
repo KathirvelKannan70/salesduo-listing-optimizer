@@ -7,6 +7,12 @@ A full-stack web application that accepts an Amazon Standard Identification Numb
 
 ---
 
+## System Architecture
+
+![System Architecture Diagram](docs/screenshots/architecture.png)
+
+---
+
 ## Application Screenshots
 
 ### Home & ASIN Search
